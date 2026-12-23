@@ -1,6 +1,11 @@
 import { createClient } from '@supabase/supabase-js';
+import { createServerClock } from './server-clock.js';
+
+const serverClock = createServerClock();
 
 let supabase = null;
+
+export const getServerTime = serverClock.now;
 
 function getRequiredEnv(name) {
   const value = process.env[name];
@@ -19,7 +24,8 @@ export function getSupabaseClient() {
 
   supabase = createClient(
     getRequiredEnv('SUPABASE_URL'),
-    getRequiredEnv('SUPABASE_SERVICE_ROLE_KEY')
+    getRequiredEnv('SUPABASE_SERVICE_ROLE_KEY'),
+    { global: { fetch: serverClock.fetch } }
   );
 
   return supabase;

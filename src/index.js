@@ -6,7 +6,8 @@
 import 'dotenv/config';
 import { processJob } from './jobs.js';
 import { createSerialJobQueue } from './job-queue.js';
-import { getSupabaseClient } from './supabase.js';
+import { createJobRunner } from './job-runner.js';
+import { getServerTime, getSupabaseClient } from './supabase.js';
 
 // ─── Supabase Setup ───────────────────────────────────────────────────────────
 
@@ -24,43 +25,9 @@ console.log('');
 
 // ─── Process a single job ─────────────────────────────────────────────────────
 
-async function handleJob(job) {
-  // Mark job as processing
-  await supabase
-    .from('access_control_jobs')
-    .update({ status: 'processing', updated_at: new Date().toISOString() })
-    .eq('id', job.id);
+const runJob = createJobRunner({ supabase, processJob, getServerTime });
 
-  try {
-    const { result } = await processJob(job);
-
-    // Mark as done
-    await supabase
-      .from('access_control_jobs')
-      .update({
-        status: 'done',
-        result,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', job.id);
-
-    console.log(`[bridge] ✓ Job ${job.id} (${job.type}) completed`);
-  } catch (err) {
-    console.error(`[bridge] ✗ Job ${job.id} (${job.type}) failed:`, err.message);
-
-    // Mark as failed with error message
-    await supabase
-      .from('access_control_jobs')
-      .update({
-        status: 'failed',
-        error: err.message,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', job.id);
-  }
-}
-
-const enqueueJob = createSerialJobQueue(handleJob);
+const enqueueJob = createSerialJobQueue(runJob);
 
 // ─── Pick up any jobs that were pending before this service started ──────────
 

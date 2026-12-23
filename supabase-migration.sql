@@ -35,16 +35,12 @@ alter publication supabase_realtime add table public.access_control_jobs;
 
 -- ─── Row Level Security ────────────────────────────────────────────────────────
 -- The bridge uses the service role key (bypasses RLS).
--- The PWA uses the anon key, so we set up RLS to allow inserts only.
+-- The PWA's server also uses the service role key, so no other role may create jobs: anyone can read
+-- the anon key from the browser and could otherwise unlock the door.
 
 alter table public.access_control_jobs enable row level security;
 
--- PWA (anon/authenticated users) can insert jobs
-create policy "Anyone can create jobs"
-  on public.access_control_jobs
-  for insert
-  to authenticated, anon
-  with check (true);
+revoke insert on public.access_control_jobs from anon, authenticated;
 
 -- Only service role can read/update jobs (the bridge)
 create policy "Service role can manage jobs"
