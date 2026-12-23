@@ -8,7 +8,7 @@ const SERVER_TIME = Date.parse('2026-12-23T05:00:00Z');
 const LAPTOP_TIME = SERVER_TIME - 75_000;
 
 // Uses the real Supabase client against a small fake of its REST API, so the filters are checked too.
-function setUp(rows, { failedClaims = 0, lostReplies = 0, replyDelayMs = 0, beforeRetry } = {}) {
+function setUp(rows, { failedClaims = 0, failedClaimStatus = 503, lostReplies = 0, replyDelayMs = 0, beforeRetry } = {}) {
   let laptopTime = LAPTOP_TIME;
   let claimAttempts = 0;
   const ran = [];
@@ -26,7 +26,14 @@ function setUp(rows, { failedClaims = 0, lostReplies = 0, replyDelayMs = 0, befo
       laptopTime += replyDelayMs;
 
       if (values.status === 'processing' && (claimAttempts += 1) <= failedClaims) {
-        return new Response(JSON.stringify({ message: 'unavailable' }), { status: 503, headers });
+        if (failedClaimStatus === 'dropped') {
+          throw new TypeError('fetch failed');
+        }
+
+        return new Response(JSON.stringify({ message: 'unavailable' }), {
+          status: failedClaimStatus,
+          headers,
+        });
       }
 
       const matches =
@@ -139,22 +146,36 @@ test('saves the reason when the device fails', async () => {
   assert.equal(jobs.get('a').error, 'device offline');
 });
 
-test('tries again when the connection drops while claiming a job', async () => {
+for (const failedClaimStatus of ['dropped', 522]) {
+  test(`keeps trying to claim a job through an outage (${failedClaimStatus})`, async () => {
+    const { jobs, ran, runJob } = setUp(
+      [{ id: 'a', type: 'add_card', status: 'pending', created_at: createdAgo(0) }],
+      { failedClaims: 7, failedClaimStatus }
+    );
+
+    await runJob({ id: 'a' });
+
+    assert.deepEqual(ran, ['a']);
+    assert.equal(jobs.get('a').status, 'done');
+  });
+}
+
+test('does not open the door when Supabase comes back long after an unlock request', async () => {
   const { jobs, ran, runJob } = setUp(
-    [{ id: 'a', type: 'add_card', status: 'pending', created_at: createdAgo(0) }],
-    { failedClaims: 2 }
+    [{ id: 'a', type: 'unlock_door', status: 'pending', created_at: createdAgo(60_000) }],
+    { failedClaims: 7, failedClaimStatus: 'dropped' }
   );
 
   await runJob({ id: 'a' });
 
-  assert.deepEqual(ran, ['a']);
-  assert.equal(jobs.get('a').status, 'done');
+  assert.deepEqual(ran, []);
+  assert.match(jobs.get('a').error, /expired/);
 });
 
-test('leaves a job pending for the next start when it can never be claimed', async () => {
+test('stops trying and leaves the job pending when Supabase refuses the claim', async () => {
   const { jobs, ran, runJob } = setUp(
     [{ id: 'a', type: 'add_card', status: 'pending', created_at: createdAgo(0) }],
-    { failedClaims: Infinity }
+    { failedClaims: Infinity, failedClaimStatus: 401 }
   );
 
   await runJob({ id: 'a' });
