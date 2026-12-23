@@ -8,27 +8,41 @@ const SERVER_TIME = Date.parse('2026-12-23T05:00:00Z');
 const LAPTOP_TIME = SERVER_TIME - 75_000;
 
 // Uses the real Supabase client against a small fake of its REST API, so the filters are checked too.
-function setUp(rows, { failedClaims = 0 } = {}) {
+function setUp(rows, { failedClaims = 0, lostReplies = 0, replyDelayMs = 0, beforeRetry } = {}) {
+  let laptopTime = LAPTOP_TIME;
   let claimAttempts = 0;
   const ran = [];
   const jobs = new Map(rows.map((row) => [row.id, { payload: {}, ...row }]));
   const clock = createServerClock({
-    now: () => LAPTOP_TIME,
+    now: () => laptopTime,
     fetch: async (input, init) => {
       const url = new URL(input);
       const values = JSON.parse(init.body);
       const job = jobs.get(url.searchParams.get('id').replace('eq.', ''));
       const wantedStatus = url.searchParams.get('status')?.replace('eq.', '');
+      const ownClaim = url.searchParams.get('or')?.match(/updated_at\.eq\."([^"]+)"/)?.[1];
       const headers = { 'content-type': 'application/json', date: new Date(SERVER_TIME).toUTCString() };
+
+      laptopTime += replyDelayMs;
 
       if (values.status === 'processing' && (claimAttempts += 1) <= failedClaims) {
         return new Response(JSON.stringify({ message: 'unavailable' }), { status: 503, headers });
       }
 
-      const matches = job && (!wantedStatus || job.status === wantedStatus);
+      const matches =
+        job &&
+        (ownClaim
+          ? job.status === 'pending' ||
+            (job.status === 'processing' && job.updated_at === ownClaim)
+          : !wantedStatus || job.status === wantedStatus);
 
       if (matches) {
         Object.assign(job, values);
+      }
+
+      if (values.status === 'processing' && claimAttempts <= lostReplies) {
+        beforeRetry?.(job);
+        return new Response(JSON.stringify({ message: 'reply lost' }), { status: 503, headers });
       }
 
       return new Response(JSON.stringify(matches ? [job] : []), { status: 200, headers });
@@ -147,4 +161,55 @@ test('leaves a job pending for the next start when it can never be claimed', asy
 
   assert.deepEqual(ran, []);
   assert.equal(jobs.get('a').status, 'pending');
+});
+
+test('runs a job once when it was claimed but the reply was lost', async () => {
+  const { jobs, ran, runJob } = setUp(
+    [{ id: 'a', type: 'add_card', status: 'pending', created_at: createdAgo(0) }],
+    { lostReplies: 2 }
+  );
+
+  await runJob({ id: 'a' });
+
+  assert.deepEqual(ran, ['a']);
+  assert.equal(jobs.get('a').status, 'done');
+});
+
+test('leaves a job alone on a retry when another copy of the program has claimed it', async () => {
+  const { ran, runJob } = setUp(
+    [{ id: 'a', type: 'add_card', status: 'pending', created_at: createdAgo(0) }],
+    {
+      lostReplies: 1,
+      beforeRetry: (job) => {
+        job.updated_at = '2026-12-23T04:59:59.000000Z';
+      },
+    }
+  );
+
+  await runJob({ id: 'a' });
+
+  assert.deepEqual(ran, []);
+});
+
+test('refuses an unlock that expired while a slow reply was on its way', async () => {
+  const { jobs, ran, runJob } = setUp(
+    [{ id: 'a', type: 'unlock_door', status: 'pending', created_at: createdAgo(14_000) }],
+    { replyDelayMs: 2_000 }
+  );
+
+  await runJob({ id: 'a' });
+
+  assert.deepEqual(ran, []);
+  assert.match(jobs.get('a').error, /expired/);
+});
+
+test('still runs a fresh unlock on a slow connection', async () => {
+  const { ran, runJob } = setUp(
+    [{ id: 'a', type: 'unlock_door', status: 'pending', created_at: createdAgo(3_000) }],
+    { replyDelayMs: 5_000 }
+  );
+
+  await runJob({ id: 'a' });
+
+  assert.deepEqual(ran, ['a']);
 });

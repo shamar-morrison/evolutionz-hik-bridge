@@ -10,6 +10,13 @@ function isExpiredUnlock(job, serverTime) {
   return job.type === 'unlock_door' && serverTime - Date.parse(job.created_at) > MAX_UNLOCK_AGE_MS;
 }
 
+// Random microseconds make the timestamp unique to one claim, even between two copies of the program.
+function createClaimTimestamp(serverTime) {
+  const microseconds = String(Math.floor(Math.random() * 1_000)).padStart(3, '0');
+
+  return new Date(serverTime).toISOString().replace('Z', `${microseconds}Z`);
+}
+
 export function createJobRunner({
   supabase,
   processJob,
@@ -30,12 +37,23 @@ export function createJobRunner({
   // Only one caller can move a job out of "pending", so a job never runs twice, and one the app has
   // cancelled never runs at all.
   async function claimJob(jobId) {
+    const claimedAt = createClaimTimestamp(getServerTime());
+
     for (let attempt = 1; attempt <= CLAIM_ATTEMPTS; attempt += 1) {
-      const { data, error } = await supabase
+      const claim = supabase
         .from('access_control_jobs')
-        .update({ status: 'processing', updated_at: new Date(getServerTime()).toISOString() })
-        .eq('id', jobId)
-        .eq('status', 'pending')
+        .update({ status: 'processing', updated_at: claimedAt })
+        .eq('id', jobId);
+
+      // A failed attempt may have claimed the job and only lost the reply, so a retry also accepts a
+      // job carrying this claim's own timestamp. Another copy's claim never matches it.
+      const { data, error } = await (
+        attempt === 1
+          ? claim.eq('status', 'pending')
+          : claim.or(
+              `status.eq.pending,and(status.eq.processing,updated_at.eq."${claimedAt}")`
+            )
+      )
         .select('*')
         .maybeSingle();
 
